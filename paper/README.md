@@ -24,6 +24,7 @@ Run every command from this `paper/` folder. `../server` is the folder that hold
 | Controlled pools, wide / narrow family (60 pools each, seeds 1000+k) | `python experiments.py ../server results/exp.json rag` and `rag_narrow` | `results/exp.json` |
 | Ablations (24 narrow pools, seeds 5000+k) | `python experiments.py ../server results/exp.json ablation 24` | `results/exp.json` |
 | Matched-count and matched-budget baselines, exact knapsack, repair statistics, metric thresholds | `python experiments_baselines.py ../server results/baselines.json 60` then `python summarise_baselines.py results/baselines.json` | `results/baselines.json` |
+| Same, with the fixed redundancy floor 0.85 instead of the calibrated floor | `python experiments_baselines.py ../server results/baselines_floor085.json 60 0.85` | `results/baselines_floor085.json` |
 | Relevance scorer: grouped cross-validation, AUC vs cosine similarity | `python rf_scorer_check.py data/rf_training_data.csv results/rf_scorer_check.json` | `results/rf_scorer_check.json` |
 | HotpotQA distractor dev set (1,000 questions, seed 0) | see below | `results/hotpotqa_1000.json` |
 
@@ -38,6 +39,23 @@ python summarise_hotpotqa.py results/hotpotqa_1000.json
 ```
 
 The first command embeds every paragraph with BAAI/bge-small-en-v1.5 (the deployed encoder) and counts tokens with its tokenizer. The second runs every selector on each question's 10-paragraph pool, under the paper's default QUBO weights. Nothing is tuned on HotpotQA.
+
+There are two redundancy floors and two data conditions. All four results are reported:
+
+| Condition | Command | Output |
+|---|---|---|
+| Unmodified, calibrated floor (80th percentile per pool) | `run ../server hotpot1000.npz results/hotpotqa_1000.json` | `results/hotpotqa_1000.json` |
+| Unmodified, fixed floor 0.85 | `run ../server hotpot1000.npz results/hotpotqa_1000_floor085.json 0.85` | `results/hotpotqa_1000_floor085.json` |
+| Restatement stress test, calibrated floor | `run ../server hotpot1000_dup3.npz results/hotpotqa_1000_dup3.json` | `results/hotpotqa_1000_dup3.json` |
+| Restatement stress test, fixed floor 0.85 | `run ../server hotpot1000_dup3.npz results/hotpotqa_1000_dup3_floor085.json 0.85` | `results/hotpotqa_1000_dup3_floor085.json` |
+
+**The restatement stress test is a constructed variant, not HotpotQA.** For each question, 3 of its paragraphs are chosen at random (seed `1000 + question index`, so gold and distractor paragraphs are equally likely to be picked). A restatement of each is appended to the pool: the same sentences with the first one moved to the end. This imitates a collection that repeats facts. A gold paragraph counts as found if it or its restatement is selected. Build it with:
+
+```
+python experiments_hotpotqa.py inject ../server <parquet> hotpot1000.npz hotpot1000_dup3.npz 3 1000
+```
+
+`hotpotqa_floor_diag.py hotpot1000.npz` shows why the calibrated floor fails on HotpotQA. It reports how often the two gold paragraphs are more similar than the pool's 80th percentile (52% of questions), so the redundancy term penalises keeping both.
 
 ## Data
 
