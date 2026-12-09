@@ -36,6 +36,8 @@ from experiments_pool import rag_pool  # noqa: E402  (identical to experiments.r
 
 OUT = sys.argv[2]
 N_INST = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+# Optional 4th argument: a fixed redundancy floor instead of the calibrated one.
+FIXED_FLOOR = float(sys.argv[4]) if len(sys.argv) > 4 else None
 
 POOL = 20
 FULL_BUDGET = 3000
@@ -44,7 +46,7 @@ THRESHOLDS = (0.80, 0.85, 0.90)
 BUDGETS = (600, 900, 1200, 1500, 2000, 3000)
 K_LIST = (3, 4, 5, 6, 8)
 FAMILIES = (("wide", 1.10), ("narrow", 1.60))
-W = QuboWeights()
+W = QuboWeights(redundancy_floor=FIXED_FLOOR)
 
 
 # ---------------------------------------------------------------------------

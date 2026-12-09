@@ -88,6 +88,67 @@ def embed_stage(parquet, cache, n_q, seed):
 
 
 # ---------------------------------------------------------------------------
+# stage 1b (stress test, reported separately): inject restatements
+# ---------------------------------------------------------------------------
+
+def inject_stage(parquet, cache_in, cache_out, n_copies, seed):
+    """
+    Labelled stress test, never a replacement for the unmodified benchmark.
+    For every question, n_copies of its 10 paragraphs are chosen uniformly at
+    random (seed + question index, so gold paragraphs are restated exactly as
+    often as distractors) and a restatement is appended to the pool: the same
+    sentences in rotated order (first sentence moved to the end), or an exact
+    copy when the paragraph has a single sentence. This imitates a collection
+    that repeats facts. Original embeddings are reused; only copies are embedded.
+    """
+    import pyarrow.parquet as pq
+    from fastembed import TextEmbedding
+    from tokenizers import Tokenizer
+
+    z = np.load(cache_in)
+    meta = json.loads(str(z["meta"]))
+    P, Qe, TOK, sizes = z["P"], z["Q"], z["tokens"], z["sizes"]
+    offs = np.concatenate([[0], np.cumsum(sizes)])
+    by_id = {r["id"]: r for r in pq.read_table(parquet).to_pylist()}
+
+    new_texts, plan = [], []
+    for qi, m in enumerate(meta):
+        r = by_id[m["id"]]
+        sents = [[s.strip() for s in ss] for ss in r["context"]["sentences"]]
+        rng = np.random.default_rng(seed + qi)
+        picks = sorted(rng.choice(len(m["titles"]), size=min(n_copies, len(m["titles"])),
+                                  replace=False).tolist())
+        for i in picks:
+            ss = sents[i]
+            body = " ".join(ss[1:] + ss[:1]) if len(ss) > 1 else " ".join(ss)
+            new_texts.append(f"{m['titles'][i]}. {body}")
+            plan.append((qi, i, body))
+
+    model = TextEmbedding(model_name="BAAI/bge-small-en-v1.5", threads=4)
+    tok = Tokenizer.from_str(model.model.tokenizer.to_str())
+    tok.no_truncation(); tok.no_padding()
+    t0 = time.perf_counter()
+    C = np.array(list(model.passage_embed(new_texts, batch_size=16)), dtype=np.float32)
+    ctok = np.array([len(tok.encode(t, add_special_tokens=False).ids) for t in new_texts], dtype=np.int32)
+    print(f"embedded {len(new_texts)} restatements in {time.perf_counter() - t0:.0f}s", flush=True)
+
+    P2, T2, S2 = [], [], []
+    k = 0
+    for qi, m in enumerate(meta):
+        P2.append(P[offs[qi]:offs[qi + 1]]); T2.append(TOK[offs[qi]:offs[qi + 1]])
+        m["copy_of"] = [-1] * len(m["titles"])
+        while k < len(plan) and plan[k][0] == qi:
+            _, i, body = plan[k]
+            m["titles"].append(m["titles"][i]); m["paras"].append(body); m["copy_of"].append(i)
+            P2.append(C[k:k + 1]); T2.append(ctok[k:k + 1])
+            k += 1
+        S2.append(len(m["titles"]))
+    np.savez_compressed(cache_out, P=np.concatenate(P2), Q=Qe, tokens=np.concatenate(T2),
+                        sizes=np.array(S2, dtype=np.int32), meta=np.array(json.dumps(meta)),
+                        seed=int(z["seed"]), inject_seed=seed, n_copies=n_copies)
+
+
+# ---------------------------------------------------------------------------
 # selectors (same definitions as experiments_baselines.py, any pool size)
 # ---------------------------------------------------------------------------
 
@@ -190,12 +251,15 @@ def norm(t):
 
 
 def metrics(p, sel):
-    g = set(p["gold"])
-    hit = len(g & set(sel))
+    # A gold paragraph counts as found if it or any restatement of it is selected.
+    s = set(sel)
+    groups = [{g} | {j for j, c in enumerate(p["copy_of"]) if c == g} for g in p["gold"]]
+    hit = sum(1 for grp in groups if grp & s)
     out = {"passages": len(sel), "tokens": int(sum(p["tok"][i] for i in sel)),
-           "sp_recall": hit / len(g), "both_gold": float(hit == len(g)),
+           "sp_recall": hit / len(groups), "both_gold": float(hit == len(groups)),
            "red_pairs_90": sum(1 for a in range(len(sel)) for b in range(a + 1, len(sel))
-                               if p["red"][sel[a], sel[b]] > 0.90)}
+                               if p["red"][sel[a], sel[b]] > 0.90),
+           "restatement_pairs": sum(1 for j, c in enumerate(p["copy_of"]) if c >= 0 and j in s and c in s)}
     if p["ans_norm"] not in ("yes", "no", ""):
         ctx = " " + norm(" ".join(p["titles"][i] + " " + p["paras"][i] for i in sel)) + " "
         out["answer_in_ctx"] = float(f" {p['ans_norm']} " in ctx)
@@ -231,7 +295,7 @@ def run_stage(cache, out_path):
         p = {"n": len(m["titles"]), "s_raw": np.clip(E @ q, 0, 1), "red": red,
              "tok": TOK[offs[qi]:offs[qi + 1]].astype(np.int64), "gold": m["gold"],
              "titles": m["titles"], "paras": m["paras"], "type": m["type"],
-             "ans_norm": norm(m["answer"])}
+             "ans_norm": norm(m["answer"]), "copy_of": m.get("copy_of", [-1] * len(m["titles"]))}
 
         anneal = {}
         for B in BUDGETS:
@@ -296,5 +360,11 @@ if __name__ == "__main__":
     if MODE == "embed":
         embed_stage(sys.argv[3], sys.argv[4], int(sys.argv[5]) if len(sys.argv) > 5 else 1000,
                     int(sys.argv[6]) if len(sys.argv) > 6 else 0)
+    elif MODE == "inject":
+        # inject <server> <parquet> <cache_in> <cache_out> <n_copies> <seed>
+        inject_stage(sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7]))
     else:
+        # run <server> <cache> <out> [fixed_floor]
+        if len(sys.argv) > 5:
+            W = QuboWeights(redundancy_floor=float(sys.argv[5]))
         run_stage(sys.argv[3], sys.argv[4])
